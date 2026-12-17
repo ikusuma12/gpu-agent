@@ -1,0 +1,15 @@
+TARGETS = {
+    "5080": {
+        "salad_managed": True,
+        "sd": {
+            "bat": r"F:\stablediffusion\Data\Packages\SD forge 4070tis\start.bat",
+            "dir": r"F:\stablediffusion\Data\Packages\SD forge 4070tis",
+            "port": 7860,
+        },
+        "ollama": {
+            "bat": r"C:\project\AI\ollama\5080_server.bat",
+            "dir": r"C:\project\AI\ollama",
+            "port": 11434,
+        },
+    }
+}

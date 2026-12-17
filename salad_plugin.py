@@ -63,6 +63,7 @@ class SaladPlugin:
         self.deficit_streak = 0
         self.auto_stop_enabled = False  # 赤字検知時の自動一時停止（デフォルトOFF）
         self._last_known_active = False
+        self._cached_grpc_port: int | None = None
 
     def _run_cmd(self, cmd: list[str], ignore_error: bool = False, env: dict | None = None) -> str:
         try:
@@ -88,11 +89,35 @@ class SaladPlugin:
 
         return self.set_chopping(True)
 
-    def pause(self) -> dict:
-        """Chopping（ジョブ稼働）を軽量一時停止する（サービスは生かしたまま）"""
+    def pause(self, wait_timeout: float = 15.0) -> dict:
+        """Chopping（ジョブ稼働）を確実に一時停止する（リトライ＋停止確認付き）"""
         if not self.is_app_running():
             return {"action": "StopActiveWorkloads", "enabled": False, "detail": "app_not_running"}
-        return self.set_chopping(False)
+
+        last_err = None
+        res = None
+        # gRPC一時タイムアウト対策で最大3回リトライ
+        for _ in range(3):
+            try:
+                res = self.set_chopping(False)
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(1.0)
+        else:
+            # 3回ともgRPCで止まらなければログを出して例外（または stop_app へフォールバック）
+            print(f"[SaladPlugin] pause gRPC failed 3 times: {last_err}")
+            raise last_err
+
+        # 実際に PAUSED / STOPPED になるまで待機（Choppingコンテナ終了待ち）
+        deadline = time.time() + wait_timeout
+        while time.time() < deadline:
+            grpc_state = self._fetch_grpc_state()
+            if grpc_state is not None and not grpc_state["is_active"]:
+                break
+            time.sleep(1.0)
+
+        return res
 
     def is_active(self) -> bool:
         """現在 Chopping フラグが ON（稼働中）かどうかを返す"""
@@ -164,6 +189,7 @@ class SaladPlugin:
             self._run_cmd(["wsl", "--shutdown"], ignore_error=True)
 
         self.deficit_streak = 0
+        self._cached_grpc_port = None  # ← 追加
         return {
             "action": "stop_app",
             "node": self.cfg.node_name,
@@ -173,18 +199,23 @@ class SaladPlugin:
     # ---------------------------------------------------------
     # C. ネイティブ gRPC 通信 & Protobuf スナップショット解析
     # ---------------------------------------------------------
-    def _get_dynamic_grpc_port(self) -> int:
+    def _get_dynamic_grpc_port(self, force_refresh: bool = False) -> int:
+        if not force_refresh and self._cached_grpc_port is not None:
+            return self._cached_grpc_port
+
         log_dir = os.path.join(os.environ.get("APPDATA", ""), "Salad", "logs")
         log_files = sorted(glob.glob(os.path.join(log_dir, "*.log")), key=os.path.getmtime, reverse=True)
         pattern = re.compile(r"Found Salad Bowl port numbers (\d+) \(gRPC\)")
 
-        for log_file in log_files[:3]:
+        for log_file in log_files[:10]:  # 3 -> 10 ファイルに拡大
             try:
                 with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in reversed(f.readlines()[-500:]):
+                    # [-500:] を外してファイル全体を後ろから探す
+                    for line in reversed(f.readlines()):
                         m = pattern.search(line)
                         if m:
-                            return int(m.group(1))
+                            self._cached_grpc_port = int(m.group(1))
+                            return self._cached_grpc_port
             except Exception:
                 pass
         raise RuntimeError("SaladのログからgRPCポート番号が見つかりません")
@@ -198,13 +229,17 @@ class SaladPlugin:
         method_path = f"{self.GRPC_SERVICE}/{method}"
         target = f"127.0.0.1:{port}"
 
-        with grpc.insecure_channel(target) as channel:
-            rpc = channel.unary_unary(
-                method_path,
-                request_serializer=lambda x: x,
-                response_deserializer=lambda x: x,
-            )
-            rpc(b"", timeout=5)
+        try:
+            with grpc.insecure_channel(target) as channel:
+                rpc = channel.unary_unary(
+                    method_path,
+                    request_serializer=lambda x: x,
+                    response_deserializer=lambda x: x,
+                )
+                rpc(b"", timeout=5)
+        except Exception:
+            self._cached_grpc_port = None  # ← 追加（pauseのリトライ2回目で新ポートを拾える）
+            raise
 
         self._last_known_active = enable  # ← 追加：最後に送った命令状態を記憶
         if not enable:
@@ -296,6 +331,7 @@ class SaladPlugin:
                 first_msg = next(stream)
                 return self._parse_monitor_snapshot(first_msg)
         except Exception:
+            self._cached_grpc_port = None
             return None
 
     # ---------------------------------------------------------
@@ -348,7 +384,8 @@ class SaladPlugin:
             state = "STOPPED"
             is_active = False
             self._last_known_active = False
-            
+
+
         elif grpc_state is not None:
             is_active = grpc_state["is_active"]
             self._last_known_active = is_active
@@ -359,6 +396,7 @@ class SaladPlugin:
                 state = "CHOPPING"
             else:
                 state = "PREPPING_OR_FINDING_JOB"
+
         else:
             # gRPCストリームが一時タイムアウトした場合は、直前のアクティブ状態を維持する
             is_active = self._last_known_active or (m_target["util_pct"] >= 15)
@@ -426,7 +464,7 @@ class SaladPlugin:
 # salad = SaladPlugin()
 # salad_router = APIRouter(prefix="/salad", tags=["Salad"])
 
-salad = SaladPlugin(PRESETS["torrent"])
+salad = SaladPlugin(PRESETS["north"])
 salad_router = APIRouter(prefix="/salad", tags=["Salad"])
 
 

@@ -4,6 +4,8 @@ import os
 import subprocess
 from fastapi import FastAPI, HTTPException
 import uvicorn
+import json
+import urllib.request
 
 from salad_plugin import salad, salad_router
 
@@ -92,22 +94,40 @@ def _sync_salad_state(gpu_name: str):
         if current and current.get("service") == "salad":
             running_processes.pop(gpu_name, None)
 
+def _unload_ritu_llm(port: int):
+    """ritu_llm 停止前に子プロセス(llama-server)のVRAMを綺麗に解放させる"""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/admin/unload",
+            data=json.dumps({"include_embedding": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5):
+            pass
+    except Exception:
+        pass  # すでに落ちている・ハングしている場合は無視して taskkill へ進む
 
-def _stop_current_on_gpu(gpu_name: str) -> str | None:
+
+def _stop_current_on_gpu(gpu_name: str, stop_salad: bool = True) -> str | None:
     """指定GPUで稼働中のサービス（プロセス または Saladフラグ）を停止"""
     _sync_salad_state(gpu_name)
     current = running_processes.get(gpu_name)
-    if current is None:
-        return None
+    svc = current["service"] if current else None
 
-    svc = current["service"]
-    if svc == "salad":
+    # 1. プロセス系（sd / ollama / ritu_llm）が動いていれば停止
+    if current is not None and svc != "salad":
+        if current.get("proc") is not None and current["proc"].poll() is None:
+            if svc == "ritu_llm":
+                _unload_ritu_llm(TARGETS[gpu_name]["ritu_llm"]["port"])
+            _kill_process(current["proc"])
+
+    # 2. Salad管理GPUなら、running_processes の状態に関係なく念のため確実に pause
+    if stop_salad and TARGETS.get(gpu_name, {}).get("salad_managed") and salad.is_app_running():
         try:
-            salad.pause()
-        except Exception:
-            pass
-    elif current.get("proc") is not None and current["proc"].poll() is None:
-        _kill_process(current["proc"])
+            salad.pause(wait_timeout=15.0)
+        except Exception as e:
+            print(f"[agent] salad.pause() failed on {gpu_name}: {e}")
 
     running_processes.pop(gpu_name, None)
     return svc
@@ -200,7 +220,7 @@ def start_service(gpu_name: str, service_name: str):
         if current is not None:
             if current["service"] == "salad":
                 return {"status": "already_running", "gpu": gpu_name, "service": "salad", "pid": None}
-            _stop_current_on_gpu(gpu_name)
+            _stop_current_on_gpu(gpu_name, stop_salad=False)  # ← ここに渡す
 
         try:
             salad.start(auto_launch_app=True)
@@ -226,13 +246,17 @@ def start_service(gpu_name: str, service_name: str):
                 "pid": current["proc"].pid,
             }
         # 別サービス（または手動起動されたSalad）が動いていれば停止
-        _stop_current_on_gpu(gpu_name)
+    _stop_current_on_gpu(gpu_name)
 
     cfg = gpu_cfg[service_name]
+    cmd = cfg["cmd"] if "cmd" in cfg else ["cmd.exe", "/c", cfg["bat"]]
+    env = os.environ.copy()
+    if "env" in cfg:
+        env.update(cfg["env"])
     new_proc = subprocess.Popen(
-        ["cmd.exe", "/c", cfg["bat"]],
+        cmd,
         cwd=cfg["dir"],
-        env=os.environ.copy(),
+        env=env,
         creationflags=subprocess.CREATE_NEW_CONSOLE,
     )
 
